@@ -1,42 +1,35 @@
-require('dotenv').config();
-const { createClient } = require('@supabase/supabase-js');
+const fs = require("fs");
+const path = require("path");
 
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
-
-const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+function resolveCachePath() {
+  const candidates = [
+    path.join(__dirname, "..", "client", "public", "calendars.json"),
+    path.join(process.cwd(), "client", "public", "calendars.json"),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || candidates[0];
+}
 
 module.exports = async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store, max-age=0');
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store, max-age=0");
 
-  const { data, error } = await supabase
-    .from('calendars')
-    .select('id, source, source_url, data, updated_at')
-    .eq('id', 'uefs')
-    .single();
+  try {
+    const raw = await fs.promises.readFile(resolveCachePath(), "utf8");
+    const payload = JSON.parse(raw);
 
-  if (error) {
-    console.error('Supabase query failed:', error.message);
+    return res.status(200).json({
+      calendars: Array.isArray(payload.calendars) ? payload.calendars : [],
+      source: payload.source || "uefs",
+      source_url: payload.source_url || null,
+      updated_at: payload.updated_at || null,
+    });
+  } catch (err) {
+    console.error("Failed to read calendars cache:", err.message);
     return res.status(500).json({
       calendars: [],
-      error: 'Falha ao obter dados do Supabase',
-      details: error.message,
+      error: "Falha ao ler cache estático de calendários",
+      details: err.message,
     });
   }
-
-  if (!data) {
-    return res.status(200).json({
-      calendars: [],
-      warning: 'Nenhum calendário encontrado. Aguardando coleta via automação.',
-    });
-  }
-
-  return res.status(200).json({
-    calendars: data.data,
-    source: data.source,
-    source_url: data.source_url,
-    updated_at: data.updated_at,
-  });
 };

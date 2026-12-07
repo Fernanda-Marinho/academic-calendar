@@ -1,115 +1,176 @@
 require("dotenv").config();
-const { fetch } = require("undici");
+const fs = require("fs");
+const path = require("path");
 const cheerio = require("cheerio");
-const { createClient } = require("@supabase/supabase-js");
-const ws = require("ws");
-
-const normalizeEnv = (value) => {
-  if (typeof value !== "string") return value;
-  return value.trim().replace(/^['"]|['"]$/g, "");
-};
-
-const SCRAPERAPI_KEY = normalizeEnv(process.env.SCRAPERAPI_KEY);
-const SUPABASE_URL = normalizeEnv(process.env.SUPABASE_URL);
-const SUPABASE_SERVICE_ROLE_KEY = normalizeEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
-
-const missing = [];
-if (!SCRAPERAPI_KEY) missing.push("SCRAPERAPI_KEY");
-if (!SUPABASE_URL) missing.push("SUPABASE_URL");
-if (!SUPABASE_SERVICE_ROLE_KEY) missing.push("SUPABASE_SERVICE_ROLE_KEY");
-if (missing.length) {
-  console.error("Missing required environment variables:", missing.join(", "));
-  process.exit(1);
-}
+const { fetch } = require("undici");
+const {
+  parsePdfBuffer,
+  fetchWithOptionalProxy,
+} = require("../lib/calendarParser");
 
 const TARGET_URL =
   "http://www.prograd.uefs.br/modules/conteudo/conteudo.php?conteudo=6";
-const SCRAPERAPI_URL = `http://api.scraperapi.com?api_key=${encodeURIComponent(SCRAPERAPI_KEY)}&url=${encodeURIComponent(TARGET_URL)}&country_code=br&render=false`;
-
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
-  global: { fetch },
-  realtime: { transport: ws },
-});
+const OUTPUT_PATH = path.join(
+  __dirname,
+  "..",
+  "client",
+  "public",
+  "calendars.json"
+);
 
 function extractPdfLinks(html) {
   const UEFS_BASE = "http://www.prograd.uefs.br/";
   const $ = cheerio.load(html);
   const urls = new Map();
 
-  $("a[href$='.pdf']").each((i, el) => {
+  $("a[href$='.pdf']").each((_, el) => {
     const href = $(el).attr("href");
     if (!href) return;
     try {
       const abs = new URL(href, UEFS_BASE).toString();
       const title = $(el).text().trim() || abs.split("/").pop();
       urls.set(abs, title);
-    } catch (err) {}
+    } catch (_) {}
   });
 
   return Array.from(urls.entries()).map(([url, title]) => ({ title, url }));
 }
 
-async function fetchHtmlViaProxy() {
-  console.log("Requesting via ScraperAPI URL:", SCRAPERAPI_URL);
-  const res = await fetch(SCRAPERAPI_URL, {
-    method: "GET",
-    headers: {
-      Accept: "text/html",
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    },
-    keepalive: false,
-    timeout: 30000,
-  });
-
-  console.log("ScraperAPI response status:", res.status);
-  console.log("ScraperAPI x-cache:", res.headers.get("x-cache") || "none");
-
-  if (!res.ok) {
-    throw new Error(`ScraperAPI returned status ${res.status}`);
+function readExistingCache() {
+  try {
+    const raw = fs.readFileSync(OUTPUT_PATH, "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_) {
+    return null;
   }
-
-  const html = await res.text();
-  console.log("ScraperAPI response length:", html.length);
-  return html;
 }
 
-async function upsertSupabase(calendars) {
-  const payload = {
-    id: "uefs",
-    source: "uefs",
-    source_url: TARGET_URL,
-    data: calendars,
-    updated_at: new Date().toISOString(),
-  };
+function inferFallbackYear(title) {
+  const match = String(title || "").match(/\b(20\d{2})\b/);
+  return match ? parseInt(match[1], 10) : undefined;
+}
 
-  const { error } = await supabase
-    .from("calendars")
-    .upsert(payload, { onConflict: "id" });
-  if (error) {
-    throw error;
+async function buildCalendarEntries(links, prevByUrl, forceReparse) {
+  const entries = [];
+
+  for (const { title, url } of links) {
+    const prev = prevByUrl.get(url);
+    const hasCachedEvents =
+      prev && Array.isArray(prev.events) && prev.events.length > 0;
+
+    if (!forceReparse && hasCachedEvents) {
+      console.log(`Reusing cached events (${prev.events.length}) for: ${title}`);
+      entries.push({
+        title,
+        url,
+        count: prev.events.length,
+        events: prev.events,
+        parsed_at: prev.parsed_at || null,
+      });
+      continue;
+    }
+
+    console.log(`Downloading and parsing PDF for: ${title} (${url})`);
+    try {
+      const pdfRes = await fetchWithOptionalProxy(url, {
+        accept: "application/pdf,*/*",
+        timeout: 30000,
+        fetchImpl: fetch,
+      });
+      const buffer = Buffer.from(await pdfRes.arrayBuffer());
+      const { events } = await parsePdfBuffer(buffer, inferFallbackYear(title));
+
+      console.log(`Parsed ${events.length} event(s) for: ${title}`);
+      entries.push({
+        title,
+        url,
+        count: events.length,
+        events,
+        parsed_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.warn(`Failed to parse "${title}" (${url}): ${err.message}`);
+      const fallbackEvents = hasCachedEvents ? prev.events : [];
+      entries.push({
+        title,
+        url,
+        count: fallbackEvents.length,
+        events: fallbackEvents,
+        parsed_at: prev?.parsed_at || null,
+        parse_error: err.message,
+      });
+    }
   }
 
-  return payload;
+  return entries;
 }
 
 async function run() {
-  console.log("Starting UEFS scraping via ScraperAPI...");
+  const forceReparse =
+    process.argv.includes("--force") || process.env.FORCE_REPARSE === "true";
 
-  const html = await fetchHtmlViaProxy();
-  const calendars = extractPdfLinks(html);
+  console.log("Starting UEFS calendar update...");
+  const htmlRes = await fetchWithOptionalProxy(TARGET_URL, {
+    accept: "text/html",
+    timeout: 30000,
+    fetchImpl: fetch,
+  });
+  const html = await htmlRes.text();
+  const links = extractPdfLinks(html);
 
-  if (!calendars.length) {
+  if (!links.length) {
     throw new Error("No calendar PDF links extracted from UEFS page.");
   }
 
-  console.log(`Found ${calendars.length} calendar entries.`);
-  await upsertSupabase(calendars);
-  console.log("Supabase upsert completed for calendars row id=uefs.");
+  console.log(`Found ${links.length} calendar PDF link(s).`);
+
+  const existing = readExistingCache();
+  const prevByUrl = new Map(
+    (existing?.calendars || []).map((item) => [item.url, item])
+  );
+
+  const calendars = await buildCalendarEntries(links, prevByUrl, forceReparse);
+
+  const stripMeta = (list) =>
+    (list || []).map(({ title, url, events, parse_error }) => ({
+      title,
+      url,
+      events,
+      parse_error: parse_error || undefined,
+    }));
+
+  if (
+    existing &&
+    JSON.stringify(stripMeta(existing.calendars)) ===
+      JSON.stringify(stripMeta(calendars))
+  ) {
+    console.log("No changes detected in calendars.json; skipping write.");
+    return;
+  }
+
+  const payload = {
+    source: "uefs",
+    source_url: TARGET_URL,
+    updated_at: new Date().toISOString(),
+    calendars,
+  };
+
+  fs.mkdirSync(path.dirname(OUTPUT_PATH), { recursive: true });
+  fs.writeFileSync(OUTPUT_PATH, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  console.log(`Updated static cache at ${OUTPUT_PATH}.`);
 }
 
-run().catch((error) => {
-  console.error("Scraping/upsert failed:", error.message);
-  console.error(error);
-  process.exit(1);
-});
+if (require.main === module) {
+  run().catch((error) => {
+    console.error("Scraping/cache update failed:", error.message);
+    console.error(error);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  extractPdfLinks,
+  buildCalendarEntries,
+  run,
+};
