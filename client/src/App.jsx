@@ -47,6 +47,7 @@ function buildICS(events, calName) {
 
 export default function App() {
   const [calendars, setCalendars] = useState([]);
+  const [updatedAt, setUpdatedAt] = useState(null);
   const [status, setStatus] = useState("");
   const [step, setStep] = useState("list");
   const [downloadHref, setDownloadHref] = useState("");
@@ -62,46 +63,80 @@ export default function App() {
     };
   }, [downloadHref]);
 
+  async function fetchCalendarsPayload() {
+    const endpoints = ["/calendars.json", "/api/calendars"];
+    let lastError;
+
+    for (const endpoint of endpoints) {
+      try {
+        const res = await fetch(endpoint, { cache: "no-store" });
+        const data = await res.json();
+        if (!res.ok) {
+          const msg = [data.error, data.details].filter(Boolean).join(": ");
+          throw new Error(msg || "Erro ao carregar calendários");
+        }
+        return data;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+
+    throw lastError || new Error("Erro ao carregar calendários");
+  }
+
   async function loadCalendars() {
     setStatus("Carregando lista de calendários...");
     try {
-      const res = await fetch("/api/calendars");
-      const data = await res.json();
-      if (!res.ok)
-        throw new Error(data.error || "Erro ao carregar calendários");
-      setCalendars(data.calendars || []);
-      setStatus("");
+      const data = await fetchCalendarsPayload();
+      const list = data.calendars || [];
+      setCalendars(list);
+      setUpdatedAt(data.updated_at || null);
+      setStatus(
+        list.length === 0
+          ? "Nenhum calendário em cache ainda. Execute a atualização para coletar os dados."
+          : ""
+      );
     } catch (err) {
       setCalendars([]);
+      setUpdatedAt(null);
       setStatus(`Erro ao carregar lista: ${err.message}`);
     }
   }
 
+  function finishWithEvents(events, title) {
+    const icsContent = buildICS(events, title);
+    const blob = new Blob([icsContent], { type: "text/calendar" });
+    const href = URL.createObjectURL(blob);
+    setDownloadHref(href);
+    setDownloadName(`${title.replace(/[^\w\d]+/g, "_")}.ics`);
+    setStatus(
+      `${events.length} evento(s) encontrados. Baixe o arquivo e importe no Google Agenda.`
+    );
+    setStep("result");
+  }
+
   async function handleCalendarClick(cal) {
     setStep("status");
+    if (Array.isArray(cal.events) && cal.events.length > 0) {
+      finishWithEvents(cal.events, cal.title);
+      return;
+    }
+
     setStatus(`Lendo "${cal.title}"...`);
     try {
       const res = await fetch(
         `/api/parse?url=${encodeURIComponent(cal.url)}&title=${encodeURIComponent(
-          cal.title,
-        )}`,
+          cal.title
+        )}`
       );
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Erro ao processar PDF");
       if (!data.events || data.events.length === 0) {
         throw new Error(
-          "Nenhum evento foi encontrado nesse PDF. O formato pode ser diferente do esperado :(",
+          "Nenhum evento foi encontrado nesse PDF. O formato pode ser diferente do esperado :("
         );
       }
-      const icsContent = buildICS(data.events, cal.title);
-      const blob = new Blob([icsContent], { type: "text/calendar" });
-      const href = URL.createObjectURL(blob);
-      setDownloadHref(href);
-      setDownloadName(`${cal.title.replace(/[^\w\d]+/g, "_")}.ics`);
-      setStatus(
-        `${data.events.length} evento(s) encontrados. Baixe o arquivo e importe no Google Agenda.`,
-      );
-      setStep("result");
+      finishWithEvents(data.events, cal.title);
     } catch (err) {
       setStatus(`Erro: ${err.message}`);
       setStep("status");
@@ -174,6 +209,12 @@ export default function App() {
 
       <footer>
         <p>Desenvolvido por: Fernanda Marinho</p>
+        {updatedAt && (
+          <p>
+            Última atualização:{" "}
+            {new Date(updatedAt).toLocaleDateString("pt-BR")}
+          </p>
+        )}
       </footer>
     </div>
   );
