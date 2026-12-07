@@ -58,15 +58,20 @@ async function buildCalendarEntries(links, prevByUrl, forceReparse) {
     const prev = prevByUrl.get(url);
     const hasCachedEvents =
       prev && Array.isArray(prev.events) && prev.events.length > 0;
+    const alreadyCheckedWithOcr = Boolean(prev && prev.parse_status);
 
-    if (!forceReparse && hasCachedEvents) {
-      console.log(`Reusing cached events (${prev.events.length}) for: ${title}`);
+    if (!forceReparse && (hasCachedEvents || alreadyCheckedWithOcr)) {
+      console.log(
+        `Reusing cached entry (${prev.events.length} events) for: ${title}`
+      );
       entries.push({
         title,
         url,
         count: prev.events.length,
         events: prev.events,
         parsed_at: prev.parsed_at || null,
+        ...(prev.parse_mode ? { parse_mode: prev.parse_mode } : {}),
+        ...(prev.parse_status ? { parse_status: prev.parse_status } : {}),
       });
       continue;
     }
@@ -79,15 +84,31 @@ async function buildCalendarEntries(links, prevByUrl, forceReparse) {
         fetchImpl: fetch,
       });
       const buffer = Buffer.from(await pdfRes.arrayBuffer());
-      const { events } = await parsePdfBuffer(buffer, inferFallbackYear(title));
+      const { events, usedOcr, hasEmbeddedText } = await parsePdfBuffer(
+        buffer,
+        inferFallbackYear(title),
+        { enableOcr: true }
+      );
 
-      console.log(`Parsed ${events.length} event(s) for: ${title}`);
+      const parse_mode = usedOcr ? "ocr" : "text";
+      const parse_status =
+        events.length > 0
+          ? "ok"
+          : !hasEmbeddedText
+            ? "scanned_unparsed"
+            : "empty";
+
+      console.log(
+        `Parsed ${events.length} event(s) (${parse_mode}) for: ${title}`
+      );
       entries.push({
         title,
         url,
         count: events.length,
         events,
         parsed_at: new Date().toISOString(),
+        parse_mode,
+        parse_status,
       });
     } catch (err) {
       console.warn(`Failed to parse "${title}" (${url}): ${err.message}`);
@@ -133,12 +154,16 @@ async function run() {
   const calendars = await buildCalendarEntries(links, prevByUrl, forceReparse);
 
   const stripMeta = (list) =>
-    (list || []).map(({ title, url, events, parse_error }) => ({
-      title,
-      url,
-      events,
-      parse_error: parse_error || undefined,
-    }));
+    (list || []).map(
+      ({ title, url, events, parse_error, parse_mode, parse_status }) => ({
+        title,
+        url,
+        events,
+        parse_error: parse_error || undefined,
+        parse_mode: parse_mode || undefined,
+        parse_status: parse_status || undefined,
+      })
+    );
 
   if (
     existing &&

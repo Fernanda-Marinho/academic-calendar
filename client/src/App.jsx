@@ -52,6 +52,7 @@ export default function App() {
   const [step, setStep] = useState("list");
   const [downloadHref, setDownloadHref] = useState("");
   const [downloadName, setDownloadName] = useState("");
+  const [selectedCalendar, setSelectedCalendar] = useState(null);
 
   useEffect(() => {
     loadCalendars();
@@ -116,9 +117,24 @@ export default function App() {
   }
 
   async function handleCalendarClick(cal) {
+    setSelectedCalendar(cal);
     setStep("status");
     if (Array.isArray(cal.events) && cal.events.length > 0) {
       finishWithEvents(cal.events, cal.title);
+      return;
+    }
+
+    if (cal.parse_status === "scanned_unparsed") {
+      setStatus(
+        "Este PDF da UEFS é uma imagem escaneada e não foi possível extrair eventos automaticamente nem via OCR."
+      );
+      return;
+    }
+
+    if (cal.parse_status === "empty") {
+      setStatus(
+        "Nenhum evento foi encontrado nesse PDF. O formato da tabela é diferente do esperado :("
+      );
       return;
     }
 
@@ -182,6 +198,18 @@ export default function App() {
           <section id="status-section">
             <h2>2. Gerando eventos...</h2>
             <p id="status-text">{status}</p>
+            {selectedCalendar?.url &&
+              status !== `Lendo "${selectedCalendar.title}"...` && (
+                <p>
+                  <a
+                    href={selectedCalendar.url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Abrir PDF original da UEFS ↗
+                  </a>
+                </p>
+              )}
             <button id="back-button" onClick={() => setStep("list")}>
               Voltar
             </button>
